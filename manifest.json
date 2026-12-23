@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "tinyskillet.agent-handoff",
+  "name": "Agent Handoff",
+  "version": "1.0.0",
+  "author": "tinyskillet",
+  "description": "Continue local Claude Code and Codex development sessions across agents.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Agent Handoff",
+    "description": "Browse sessions and carry development context to another agent.",
+    "category": "AI",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
