@@ -27,7 +27,7 @@ Ui.Panel {
   property bool interruptedOnly: false
   property bool contextExpanded: false
   property string targetAccount: ""
-  property string mode: "focused"
+  property string mode: "compact"
   property string message: ""
   property string notice: ""
   property string action: ""
@@ -37,6 +37,7 @@ Ui.Panel {
   property double cachedAt: 0
   readonly property bool busy: worker.running
   readonly property bool refreshing: listWorker.running
+  readonly property var activeVariant: preview && preview.variants ? preview.variants[mode] || null : null
   readonly property string destination: selected && selected.provider === "claude" ? "codex" : "claude"
   readonly property var destinations: accounts.filter(function(a) { return a.provider === root.destination })
   readonly property var destinationChoice: destinations.find(function(a) { return a.id === root.targetAccount }) || null
@@ -105,8 +106,20 @@ Ui.Panel {
     contextExpanded = false
     var choice = destinations.find(function(a) { return a.active }) || destinations[0]
     targetAccount = choice ? choice.id : ""
-    mode = "focused"
+    mode = "compact"
     execute("preview", [session.provider, session.id, session.account])
+  }
+  function changeMode(value) {
+    if (busy || !preview) return
+    mode = value
+    if (!preview.variants[value]) execute("variant", [preview.key, value])
+  }
+  function modeLabel(value) {
+    var label = value === "full" ? strings.t(root.preview && root.preview.native ? "fullConversation" : "fullContext") : strings.t(value)
+    var view = root.preview && root.preview.variants ? root.preview.variants[value] : null
+    if (view && !(value === "full" && root.preview.native))
+      return strings.t("modeTokens").arg(label).arg(Commons.I18n.formatNumber(view.tokens))
+    return label
   }
   function back() {
     if (busy) return
@@ -124,7 +137,13 @@ Ui.Panel {
       if (action === "preview") {
         if (opened && selected) {
           preview = result
-          mode = result.native ? "native" : "focused"
+          mode = "compact"
+        }
+      } else if (action === "variant") {
+        if (opened && preview) {
+          var variants = Object.assign({}, preview.variants)
+          variants[result.mode] = result.view
+          preview = Object.assign({}, preview, {variants: variants})
         }
       } else if (action === "copy") {
         notice = strings.t("copied")
@@ -448,7 +467,7 @@ Ui.Panel {
                   clip: true
                   boundsBehavior: Flickable.StopAtBounds
                   Controls.ScrollBar.vertical: Controls.ScrollBar { policy: Controls.ScrollBar.AsNeeded }
-                  Label { id: document; width: parent.width - Style.space(12); text: root.preview ? root.preview.excerpt : ""; font.pixelSize: Style.font.caption }
+                  Label { id: document; width: parent.width - Style.space(12); text: root.activeVariant ? root.activeVariant.excerpt : strings.t("previewing"); font.pixelSize: Style.font.caption }
                 }
               }
             }
@@ -473,10 +492,31 @@ Ui.Panel {
             Ui.Dropdown {
               width: parent.width
               showLabel: false
-              visible: root.preview ? root.preview.native : false
-              options: [{value:"native",label:strings.t("native")},{value:"focused",label:strings.t("focused")}]
+              enabled: !root.busy
+              options: ["compact", "detailed", "full"].map(function(value) { return {value: value, label: root.modeLabel(value)} })
               value: root.mode
-              onChanged: function(value) { root.mode = value }
+              onChanged: function(value) { root.changeMode(value) }
+            }
+            Label {
+              width: parent.width
+              visible: root.busy && root.action === "variant"
+              text: strings.t("previewing")
+              color: root.dim
+              font.pixelSize: Style.font.caption
+            }
+            Label {
+              width: parent.width
+              visible: root.activeVariant !== null && root.activeVariant.overBudget
+              text: strings.t("budgetExceeded")
+              color: root.dim
+              font.pixelSize: Style.font.caption
+            }
+            Label {
+              width: parent.width
+              visible: root.mode === "full" && root.preview !== null && root.preview.native && root.activeVariant !== null
+              text: root.activeVariant ? strings.t("nativeEstimate").arg(Commons.I18n.formatNumber(root.activeVariant.tokens)) : ""
+              color: root.dim
+              font.pixelSize: Style.font.caption
             }
             Label {
               width: parent.width
@@ -487,17 +527,17 @@ Ui.Panel {
             }
             Ui.Button {
               width: parent.width
-              text: root.busy ? strings.t("transferring") : strings.t("continue").arg(root.providerName(root.destination))
+              text: root.busy && root.action === "continue" ? strings.t("transferring") : strings.t("continue").arg(root.providerName(root.destination))
               iconText: "󰆍"
               active: true
               focusable: true
-              enabled: !root.busy && root.destinationChoice !== null && root.preview !== null && root.preview.status !== "working"
+              enabled: !root.busy && root.destinationChoice !== null && root.preview !== null && root.activeVariant !== null && root.preview.status !== "working"
               onClicked: root.execute("continue", [root.preview.key, root.destination, root.targetAccount, root.mode])
             }
             Row {
               width: parent.width
               spacing: Style.space(8)
-              Ui.Button { width: (parent.width - parent.spacing) / 2; text: strings.t("copy"); iconText: "󰆏"; focusable: true; enabled: !root.busy; onClicked: root.execute("copy", [root.preview.key]) }
+              Ui.Button { width: (parent.width - parent.spacing) / 2; text: strings.t("copy"); iconText: "󰆏"; focusable: true; enabled: !root.busy && root.activeVariant !== null; onClicked: root.execute("copy", [root.preview.key, root.mode]) }
               Ui.Button { width: (parent.width - parent.spacing) / 2; text: strings.t("retry"); iconText: "󰑐"; focusable: true; enabled: !root.busy; onClicked: root.selectSession(root.selected) }
             }
           }

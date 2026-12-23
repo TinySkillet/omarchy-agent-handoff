@@ -11,6 +11,8 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,10 +20,11 @@ import threading
 import time
 import uuid
 
+import context_packet as packet
+
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omarchy/agent-handoff"
 PROVIDERS = ("claude", "codex")
 MAX_TRANSCRIPT = 64 * 1024 * 1024
-MAX_DOCUMENT = 180_000
 MAX_LINE = 8 * 1024 * 1024
 MAX_SESSIONS = 60
 UUID = re.compile(r"^[0-9a-f-]{36}$", re.I)
@@ -257,11 +260,15 @@ def blocks(message):
     return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
 
 
+LAUNCH_GRACE = 1.5
+SHELL_ECHO = ("<bash-input>", "<bash-stdout>", "<bash-stderr>")
+
+
 def claude_prompt(item):
     if item.get("type") != "user" or item.get("isMeta") or item.get("isSidechain") or item.get("isCompactSummary"):
         return ""
     text = "\n".join(str(b.get("text", "")) for b in blocks(item.get("message", {})) if b.get("type") == "text")
-    if text.lstrip().startswith(("<local-command-", "<command-name>", "<task-notification>")):
+    if text.lstrip().startswith(("<local-command-", "<command-name>", "<task-notification>", *SHELL_ECHO)):
         return ""
     return text
 
@@ -331,7 +338,7 @@ def claude_sessions(account, events):
                 status = claude_failure_status(path) or status
             if event.get("at", 0) + 3000 >= modified and event.get("error") == "rate_limit":
                 status = "rate_limit"
-            sessions.append({"provider": "claude", "id": path.stem, "account": account["id"], "cwd": info["cwd"], "title": brief(live.get("name") or info["title"] or "Claude session"), "branch": brief(info["branch"], 80), "updated": modified, "status": status, "path": str(path.resolve())})
+            sessions.append({"provider": "claude", "id": path.stem, "account": account["id"], "cwd": info["cwd"], "title": brief(live.get("name") or info["title"] or "Claude session"), "branch": brief(info["branch"], 80), "updated": modified, "status": status, "path": str(path.resolve()), "handoffKey": next(iter(packet.HANDOFF_PATH.findall(info["title"])), "") if packet.is_startup(info["title"]) else ""})
         except (OSError, ValueError, TypeError):
             continue
     return sessions
@@ -359,7 +366,7 @@ def codex_sessions(account):
         if thread.get("parentThreadId") or thread.get("ephemeral") or not thread.get("cwd"):
             continue
         status = (thread.get("status") or {}).get("type", "unknown")
-        result.append({"provider": "codex", "id": thread["id"], "account": account["id"], "cwd": thread["cwd"], "title": brief(thread.get("name") or thread.get("preview") or "Codex session"), "branch": brief((thread.get("gitInfo") or {}).get("branch"), 80), "updated": int(thread.get("updatedAt", 0) * 1000), "status": thread.get("handoffStatus") or {"active": "working", "idle": "done", "systemError": "failed"}.get(status, "unknown"), "handoffKey": next(iter(re.findall(r"(?:agent-handoff/)([a-f0-9]{32})\.md", thread.get("preview") or "")), "")})
+        result.append({"provider": "codex", "id": thread["id"], "account": account["id"], "cwd": thread["cwd"], "title": brief(thread.get("name") or thread.get("preview") or "Codex session"), "branch": brief((thread.get("gitInfo") or {}).get("branch"), 80), "updated": int(thread.get("updatedAt", 0) * 1000), "status": thread.get("handoffStatus") or {"active": "working", "idle": "done", "systemError": "failed"}.get(status, "unknown"), "handoffKey": next(iter(packet.HANDOFF_PATH.findall(thread.get("preview") or "")), "")})
     return result
 
 
@@ -384,10 +391,13 @@ def session_list(all_accounts=None):
         key = session.pop("handoffKey", "")
         if key:
             link = read_json(STATE / f"{key}.json", None)
-            if link and link.get("launched") and link.get("destination") == "codex" and not link.get("destinationId"):
-                with locked("lineage"):
-                    link["destinationId"] = session["id"]
-                    write_private(STATE / f"{key}.json", json.dumps(link))
+            if link and link.get("taskTitle") and session["title"].startswith(packet.STARTUP_PREFIX.strip()):
+                session["title"] = brief(link["taskTitle"])
+            if link and link.get("launched") and link.get("destination") == session["provider"] and link.get("destinationId") in (None, "", session["id"]) and link.get("destinationAccount") == session["account"] and Path(link.get("cwd", "")).resolve() == Path(session["cwd"]).resolve():
+                if not link.get("destinationId"):
+                    with locked("lineage"):
+                        link["destinationId"] = session["id"]
+                        write_private(STATE / f"{key}.json", json.dumps(link))
     return {"sessions": sessions[:MAX_SESSIONS], "accounts": [{k: v for k, v in a.items() if k != "home"} for a in all_accounts], "warnings": errors, "generatedAt": int(time.time() * 1000)}
 
 
@@ -417,6 +427,11 @@ def claude_record_evidence(item, tools):
     elif item.get("type") == "user" and item.get("isCompactSummary"):
         text = "\n".join(str(b.get("text", "")) for b in blocks(message) if b.get("type") == "text")
         entries.append(evidence("Compaction summary", text))
+    elif item.get("type") == "user" and not item.get("isMeta"):
+        # Commands the user ran with "!" are evidence, never instructions.
+        text = "\n".join(str(b.get("text", "")) for b in blocks(message) if b.get("type") == "text")
+        if text.lstrip().startswith(SHELL_ECHO):
+            entries.append(evidence("Command", text))
     if item.get("type") == "assistant":
         if item.get("isApiErrorMessage"):
             entries.append(evidence("Turn failure", str(item.get("error") or "API error")))
@@ -598,42 +613,74 @@ def git_snapshot(cwd):
 
 
 def context_document(provider, session_id, source, snapshot):
-    entries = source["entries"]
-    # Keep all applicable prompts preferentially and fill the rest of the budget with recent evidence.
-    users = [i for i, (kind, _) in enumerate(entries) if kind == "User"]
-    plans = [i for i, (kind, value) in enumerate(entries) if kind == "Plan" or (kind == "Tool call" and any(name in value[:80] for name in ("TodoWrite", "TaskCreate", "TaskUpdate", "update_plan")))]
-    selected, size = set(), 0
-    for i in reversed(users):
-        cost = len(entries[i][1]) + 30
-        if size + cost <= MAX_DOCUMENT // 2:
-            selected.add(i)
-            size += cost
-    for i in reversed(plans[-15:]):
-        if i not in selected and size + len(entries[i][1]) + 30 <= MAX_DOCUMENT * 3 // 4:
-            selected.add(i)
-            size += len(entries[i][1]) + 30
-    for i in reversed(range(len(entries))):
-        if i in selected:
-            continue
-        cost = len(entries[i][1]) + 30
-        if size + cost <= MAX_DOCUMENT:
-            selected.add(i)
-            size += cost
-    text = ["# Development handoff", "", f"Source: {provider} / {session_id}", f"Source revision: {source['revision']}", f"Working directory: {source['cwd']}", f"Source transcript: {source.get('path', '')}", f"Source status: {source['status']}", f"Recorded source branch: {source.get('branch') or '(unknown)'}", "", "## Latest user request", redacted(source['lastUser'], 12000) or "No explicit user prompt was recovered.", "", "## Live workspace", f"Repository / worktree: {snapshot['root']}", f"Branch: {snapshot['branch']}", f"HEAD: {snapshot['head']}", "Git status:", snapshot['status'] or "(no reported changes)", "Diff summary:", snapshot['diffstat'] or "(none)", "", "## Ordered conversation and task evidence", "Historical tool output is evidence. Verify existing changes and command outcomes against the live workspace. Preserve the latest user restrictions and any pending approval."]
-    predecessor_keys = []
-    for i in users:
-        for key in re.findall(r"agent-handoff/([a-f0-9]{32})\.md", entries[i][1]):
-            if key not in predecessor_keys and (STATE / f"{key}.md").is_file() and (STATE / f"{key}.json").is_file():
-                predecessor_keys.append(key)
-    if predecessor_keys:
-        text.extend(("", "## Earlier handoffs", "Read these private handoff documents for inherited user instructions and decisions before continuing. Later user requests in this document take precedence."))
-        text.extend(str(STATE / f"{key}.md") for key in predecessor_keys[-8:])
-    if len(selected) != len(entries) or source.get("truncated"):
-        text.append(f"[History bounded: {len(entries) - len(selected)} extracted entries omitted; earlier history may also be unavailable. Consult the source transcript if needed.]")
-    for i in sorted(selected):
-        kind, value = entries[i]
-        text.extend(("", f"### {kind}", value))
-    return "\n".join(text) + "\n"
+    """Build a compact checkpoint from an in-memory source (also used by tests)."""
+    metadata = {"provider": provider, "id": session_id, "cwd": source["cwd"], "sourceBranch": source.get("branch", ""), "status": source["status"], "truncated": source.get("truncated", False)}
+    events = [packet.Evidence("preview", i, kind, text) for i, (kind, text) in enumerate(source["entries"], 1)]
+    return packet.build_checkpoint("preview", metadata, snapshot, events, "compact", packet.TokenCounter(STATE))[0]
+
+
+def mode_name(mode):
+    return {"focused": "compact", "native": "full"}.get(mode, mode)
+
+
+def document_path(key, mode):
+    mode = mode_name(mode)
+    if not packet.KEY_PATTERN.fullmatch(key) or mode not in packet.MODES:
+        raise HandoffError("Invalid handoff mode or identifier.")
+    suffix = "" if mode == "compact" else "." + mode
+    return STATE / f"{key}{suffix}.md"
+
+
+def summarize_variant(document, counter, over_budget=False):
+    excerpt = document[:12000]
+    if len(document) > len(excerpt):
+        excerpt += "\n[Preview truncated. Copy handoff to read the complete prepared document.]"
+    return {"tokens": counter.count(document), "countMethod": counter.method, "overBudget": over_budget, "excerpt": excerpt}
+
+
+def stored_variant(view):
+    return {key: value for key, value in view.items() if key != "excerpt"}
+
+
+def prepare_variants(key, metadata, source):
+    counter = packet.TokenCounter(STATE)
+    private_state()
+    own = packet.write_index(STATE, key, source["entries"])
+    inherited = packet.inherited_checkpoint(STATE, metadata["predecessors"])
+    combined = packet.unique_events(inherited + own)
+    variants, checkpoint = {}, []
+    for mode in ("compact", "detailed"):
+        document, selected, over_budget = packet.build_checkpoint(key, metadata, metadata["snapshot"], combined, mode, counter)
+        write_private(document_path(key, mode), document)
+        variants[mode] = summarize_variant(document, counter, over_budget)
+        checkpoint.extend(selected)
+    metadata["checkpoint"] = [event.record() for event in packet.unique_events(checkpoint)]
+    metadata["variants"] = {mode: stored_variant(view) for mode, view in variants.items()}
+    metadata["taskTitle"] = brief(next((event.text for event in combined if event.kind == "User"), ""))
+    return variants, packet.meaningful_latest(combined), len(own)
+
+
+def ensure_variant(key, mode):
+    mode = mode_name(mode)
+    path = document_path(key, mode)
+    with locked("packet-" + key):
+        metadata = load_prepared(key)
+        counter = packet.TokenCounter(STATE)
+        if path.is_file():
+            document = path.read_text()
+            recorded = metadata.get("variants", {}).get(mode, {})
+            return summarize_variant(document, counter, recorded.get("overBudget", False))
+        if mode != "full" or not (STATE / f"{key}.sqlite").is_file():
+            raise HandoffError("Refresh this preview to prepare the selected handoff mode.")
+        origins = packet.lineage(STATE, [key])
+        events = (event for origin in origins for event in packet.iter_evidence_rows(STATE, origin, newest=True))
+        protected = packet.inherited_checkpoint(STATE, [key])
+        document = packet.build_full(key, metadata, metadata["snapshot"], events, protected, counter)
+        write_private(path, document)
+        view = summarize_variant(document, counter)
+        metadata.setdefault("variants", {})[mode] = stored_variant(view)
+        write_private(STATE / f"{key}.json", json.dumps(metadata))
+        return view
 
 
 def prepare(provider, session_id, source_account, all_accounts):
@@ -651,19 +698,27 @@ def prepare(provider, session_id, source_account, all_accounts):
     else:
         source = codex_evidence(account, session_id)
     snapshot = git_snapshot(source["cwd"])
-    document = context_document(provider, session_id, source, snapshot)
     key = uuid.uuid4().hex
-    metadata = {"provider": provider, "id": session_id, "account": source_account, "revision": source["revision"], "cwd": source["cwd"], "path": source.get("path", ""), "snapshot": snapshot, "status": source["status"], "created": time.time()}
-    write_private(STATE / f"{key}.md", document)
-    write_private(STATE / f"{key}.json", json.dumps(metadata))
-    excerpt = document[:12000]
-    if len(document) > len(excerpt):
-        excerpt += "\n[Preview truncated. Copy handoff to read the complete prepared document.]"
+    predecessors = packet.prior_keys(STATE, source["entries"], provider, session_id, source_account, source["cwd"])
+    metadata = {
+        "provider": provider, "id": session_id, "account": source_account, "revision": source["revision"],
+        "cwd": source["cwd"], "path": source.get("path", ""), "snapshot": snapshot, "status": source["status"],
+        "sourceBranch": source.get("branch") or "", "truncated": bool(source.get("truncated")),
+        "created": time.time(), "predecessors": predecessors, "formatVersion": 2,
+    }
+    try:
+        variants, latest, count = prepare_variants(key, metadata, source)
+        write_private(STATE / f"{key}.json", json.dumps(metadata))
+    except Exception:
+        for mode in packet.MODES:
+            document_path(key, mode).unlink(missing_ok=True)
+        (STATE / f"{key}.sqlite").unlink(missing_ok=True)
+        raise
     return {
         "key": key, "cwd": source["cwd"], "branch": snapshot["branch"], "sourceBranch": source.get("branch") or "",
         "status": source["status"], "changes": snapshot["status"],
-        "latest": redacted(source["lastUser"], 8000), "excerpt": excerpt,
-        "entries": len(source["entries"]),
+        "latest": redacted(latest, 8000), "variants": variants, "excerpt": variants["compact"]["excerpt"],
+        "entries": count, "incremental": bool(predecessors),
         "native": provider == "claude" and Path(source.get("path", "")).is_relative_to(Path.home() / ".claude/projects"),
     }
 
@@ -704,6 +759,24 @@ def native_import(metadata, target):
         return thread_id
 
 
+def start_detached(command, cwd, env):
+    """Start a terminal launcher, reporting only an immediate failure.
+
+    The launcher becomes the terminal and lives as long as its window, so waiting
+    on it with a timeout would kill the agent that was just opened. It calls
+    setsid itself; a new session here would make that fork and hide failures.
+    """
+    with tempfile.TemporaryFile("w+", errors="replace") as errors:
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
+        try:
+            code = process.wait(LAUNCH_GRACE)
+        except subprocess.TimeoutExpired:
+            return
+        if code:
+            errors.seek(0)
+            raise HandoffError(f"The terminal could not be opened: {brief(errors.read(4000), 120)}")
+
+
 def launch_terminal(target, cwd, prompt=None, session_id=None):
     if not Path(cwd).is_dir():
         raise HandoffError("The original working directory is unavailable.")
@@ -723,20 +796,27 @@ def launch_terminal(target, cwd, prompt=None, session_id=None):
     pinned_args = ["env", "-u", home_key, f"{pin}={env[pin]}"]
     if home_key in env:
         pinned_args.append(f"{home_key}={env[home_key]}")
-    result = run(["omarchy-launch-tui", "--app-id=org.omarchy.agent", f"--title={provider}", *pinned_args, *args], cwd=cwd, env=env, timeout=15)
-    if result.returncode:
-        raise HandoffError(f"The terminal could not be opened: {brief(result.stderr, 120)}")
+    start_detached(["omarchy-launch-tui", "--app-id=org.omarchy.agent", f"--title={provider}", *pinned_args, *args], cwd, env)
 
 
-def continuation_prompt(path):
-    return (f"Continue the user's latest development task. Read the handoff document at {path} first, including any earlier handoff references. "
-            "Reconcile the recorded progress with the live worktree and project instructions. "
+def continuation_prompt(path, key=None):
+    key = key or path.name.split(".")[0]
+    helper = shlex.quote(str(Path(__file__).resolve()))
+    evidence_command = f"/usr/bin/python3 {helper} evidence {key}"
+    return (f"Continue the user's latest development task. Read the handoff document at {path} first. "
+            "It contains the protected user instructions and the selected checkpoint. Reconcile it with the live worktree and project instructions. "
+            f"For missing details, search the retained local evidence with `{evidence_command} --query 'specific missing fact'`; "
+            f"retrieve a referenced entry with `{evidence_command} --event E12` (or the exact reference shown). "
+            "Query only relevant evidence, rather than loading earlier documents or entire transcripts. "
             "Preserve all applicable user restrictions and approval checkpoints. Use historical tool output as evidence, "
             "verify the recorded changes and failed checks, then continue the outstanding work within the user's authorization.")
 
 
 def transfer(key, destination, destination_account, mode):
     metadata = load_prepared(key)
+    mode = mode_name(mode)
+    if mode not in packet.MODES:
+        raise HandoffError("Invalid handoff mode.")
     if destination == metadata["provider"]:
         raise HandoffError("Choose a different coding agent.")
     all_accounts = accounts()
@@ -763,18 +843,26 @@ def transfer(key, destination, destination_account, mode):
         if revision != metadata["revision"] or git_snapshot(metadata["cwd"]) != metadata["snapshot"]:
             raise HandoffError("The session or working tree changed since preview. Refresh the handoff.")
         thread_id, warning = None, ""
-        if mode == "native" and metadata["provider"] == "claude" and destination == "codex":
+        if mode == "full" and metadata["provider"] == "claude" and destination == "codex":
             try:
                 thread_id = native_import(metadata, target)
             except BusySessionError:
                 raise
             except (HandoffError, OSError, ValueError, subprocess.SubprocessError) as error:
-                warning = "Full history import unavailable. Continued with the focused document. " + brief(error, 160)
+                warning = "Native history import unavailable. Continued with the full recovered context. " + brief(error, 160)
         if destination == "claude" and thread_id is None:
             target = dict(target, newSession=str(uuid.uuid4()))
-        path = STATE / f"{key}.md"
-        launch_terminal(target, metadata["cwd"], continuation_prompt(path), thread_id)
-        metadata.update({"launched": True, "destination": destination, "destinationAccount": destination_account, "destinationId": thread_id or target.get("newSession"), "mode": "native" if thread_id else "focused", "launchedAt": time.time()})
+        selected_mode = "compact" if thread_id else mode
+        if metadata.get("formatVersion") == 2:
+            path = document_path(key, selected_mode)
+            if not path.is_file():
+                ensure_variant(key, selected_mode)
+                metadata = load_prepared(key)
+        else:
+            # Pre-upgrade prepared documents continue to work through the old CLI modes.
+            path = document_path(key, "compact")
+        launch_terminal(target, metadata["cwd"], continuation_prompt(path, key), thread_id)
+        metadata.update({"launched": True, "destination": destination, "destinationAccount": destination_account, "destinationId": thread_id or target.get("newSession"), "mode": "native" if thread_id else mode, "launchedAt": time.time()})
         write_private(STATE / f"{key}.json", json.dumps(metadata))
         with locked("events"):
             events = read_json(STATE / "events.json", {})
@@ -825,15 +913,31 @@ def main():
     cmd.add_argument("key")
     cmd.add_argument("destination", choices=PROVIDERS)
     cmd.add_argument("account")
-    cmd.add_argument("mode", choices=("native", "focused"))
+    cmd.add_argument("mode", choices=(*packet.MODES, "native", "focused"))
     cmd = subs.add_parser("copy")
     cmd.add_argument("key")
+    cmd.add_argument("mode", nargs="?", default="compact", choices=(*packet.MODES, "native", "focused"))
+    cmd = subs.add_parser("variant")
+    cmd.add_argument("key")
+    cmd.add_argument("mode", choices=packet.MODES)
+    cmd = subs.add_parser("evidence", help="Retrieve bounded source evidence from an existing handoff")
+    cmd.add_argument("key")
+    query = cmd.add_mutually_exclusive_group(required=True)
+    query.add_argument("--query")
+    query.add_argument("--event")
+    cmd.add_argument("--max-tokens", type=int, default=1600)
+    cmd.add_argument("--limit", type=int, default=6)
     subs.add_parser("hook")
     subs.add_parser("discard-previews", help="Remove unlaunched handoff previews only")
     args = parser.parse_args()
     try:
         if args.action == "hook":
             hook_event(json.loads(sys.stdin.read(65536)))
+            return
+        if args.action == "evidence":
+            load_prepared(args.key)
+            result = packet.search_evidence(STATE, args.key, args.query or "", max(200, min(4000, args.max_tokens)), packet.TokenCounter(STATE), max(1, min(12, args.limit)), args.event)
+            print(result)
             return
         if args.action == "discard-previews":
             removed = 0
@@ -844,7 +948,9 @@ def main():
                 if value and not value.get("launched"):
                     with locked(hashlib.sha256(value["snapshot"]["root"].encode()).hexdigest()[:24]):
                         if not read_json(path, {}).get("launched"):
-                            (STATE / f"{path.stem}.md").unlink(missing_ok=True)
+                            for mode in packet.MODES:
+                                document_path(path.stem, mode).unlink(missing_ok=True)
+                            (STATE / f"{path.stem}.sqlite").unlink(missing_ok=True)
                             path.unlink(missing_ok=True)
                             removed += 1
             result = {"removed": removed}
@@ -853,18 +959,23 @@ def main():
             write_private(STATE / "list-cache.json", json.dumps(result, ensure_ascii=False))
         elif args.action == "preview":
             result = prepare(args.provider, args.session, args.account, accounts())
+        elif args.action == "variant":
+            result = {"mode": args.mode, "view": ensure_variant(args.key, args.mode)}
         elif args.action == "continue":
             result = transfer(args.key, args.destination, args.account, args.mode)
         elif args.action == "open":
             result = open_source(args.provider, args.session, args.account)
         else:
             load_prepared(args.key)
-            proc = subprocess.run(["wl-copy", "--type", "text/plain"], input=(STATE / f"{args.key}.md").read_text(), text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            path = document_path(args.key, args.mode)
+            if not path.is_file():
+                ensure_variant(args.key, args.mode)
+            proc = subprocess.run(["wl-copy", "--type", "text/plain"], input=path.read_text(), text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             if proc.returncode:
                 raise HandoffError("Could not copy the handoff.")
             result = {"ok": True}
         print(json.dumps(result, ensure_ascii=False))
-    except (HandoffError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+    except (HandoffError, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
         if args.action == "hook":
             return
         print(json.dumps({"error": redacted(str(error), 350)}))

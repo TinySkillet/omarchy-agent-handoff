@@ -15,8 +15,6 @@
   "back": "Back to sessions",
   "source": "Source session",
   "destination": "Continue in",
-  "native": "Full conversation",
-  "focused": "Focused context",
   "latest": "Latest user request",
   "workspace": "Current worktree",
   "clean": "No reported Git changes",
@@ -53,5 +51,12 @@
     "other": "%1 recorded events"
   },
   "noRequest": "No explicit user prompt was recovered.",
-  "sourceBranch": "Recorded source branch: %1"
+  "sourceBranch": "Recorded source branch: %1",
+  "compact": "Compact",
+  "detailed": "Detailed",
+  "fullConversation": "Full conversation",
+  "fullContext": "Full context",
+  "modeTokens": "%1 · ~%2 tokens",
+  "budgetExceeded": "Required instructions exceed the target and have been retained.",
+  "nativeEstimate": "~%1 recovered text tokens; native history may differ."
 }
